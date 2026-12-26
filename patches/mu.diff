@@ -1,0 +1,34 @@
+diff --git a/Silicon/Apple/AppleSiliconPkg/Drivers/AppleNANDStorageDxe/AppleNANDStorageDxe.c b/Silicon/Apple/AppleSiliconPkg/Drivers/AppleNANDStorageDxe/AppleNANDStorageDxe.c
+index 1e0ec0a..6f1f004 100644
+--- a/Silicon/Apple/AppleSiliconPkg/Drivers/AppleNANDStorageDxe/AppleNANDStorageDxe.c
++++ b/Silicon/Apple/AppleSiliconPkg/Drivers/AppleNANDStorageDxe/AppleNANDStorageDxe.c
+@@ -3467,19 +3467,26 @@ DiscoverHardware (
+           PropertyContains (AnsNode, "compatible", "t8103");
+ #endif
+ #if defined (SILICON_PLATFORM) && \
+-    ((SILICON_PLATFORM == 6030) || (SILICON_PLATFORM == 6031) || \
++    ((SILICON_PLATFORM == 6020) || (SILICON_PLATFORM == 6021) || \
++     (SILICON_PLATFORM == 6022) || \
++     (SILICON_PLATFORM == 6030) || (SILICON_PLATFORM == 6031) || \
+      (SILICON_PLATFORM == 6032) || (SILICON_PLATFORM == 6034) || \
+      (SILICON_PLATFORM == 8122))
+   T603x = TRUE;
+ #else
+   T603x = ((ArmIoNode != NULL) &&
+-           (PropertyContains (ArmIoNode, "compatible", "t6030") ||
++           (PropertyContains (ArmIoNode, "compatible", "t6020") ||
++            PropertyContains (ArmIoNode, "compatible", "t6021") ||
++            PropertyContains (ArmIoNode, "compatible", "t6022") ||
++            PropertyContains (ArmIoNode, "compatible", "t6030") ||
+             PropertyContains (ArmIoNode, "compatible", "t6031") ||
+             PropertyContains (ArmIoNode, "compatible", "t6032") ||
+             PropertyContains (ArmIoNode, "compatible", "t6034") ||
+             PropertyContains (ArmIoNode, "compatible", "t8122"))) ||
+           ((RootNode != NULL) &&
+-           (PropertyContains (RootNode, "compatible", "j514") ||
++           (PropertyContains (RootNode, "compatible", "j414") ||
++            PropertyContains (RootNode, "compatible", "j416") ||
++            PropertyContains (RootNode, "compatible", "j514") ||
+             PropertyContains (RootNode, "compatible", "j516")));
+ #endif
+ #if defined (SILICON_PLATFORM) && (SILICON_PLATFORM == 8142)

@@ -1,0 +1,551 @@
+diff --git a/rust/src/chainload.rs b/rust/src/chainload.rs
+index d86f2c8..e7d64b9 100644
+--- a/rust/src/chainload.rs
++++ b/rust/src/chainload.rs
+@@ -103,7 +103,7 @@ fn read_file(root: &Root, path: &str) -> Result<Vec<u8>, Error> {
+         return Err(Error::InvalidFile);
+     }
+     let size = entry.len() as usize;
+-    if size == 0 || size > 256 * 1024 * 1024 {
++    if size == 0 || size > 1024 * 1024 * 1024 {
+         return Err(Error::InvalidFile);
+     }
+     let mut file = entry.to_file();
+@@ -192,7 +192,7 @@ fn open_esp(uuid: Uuid) -> Result<(FileSystem<nvme::NVMEStorage>, u64, u64), Err
+     let storage = nvme::NVMEStorage::new(1, offset)
+         .with_extent(sectors)
+         .map_err(|_| Error::BadArgs)?
+-        .with_read_budget(512 * 1024 * 1024 / 4096);
++        .with_read_budget(1024 * 1024 * 1024 / 4096);
+     let opts = FsOptions::new().update_accessed_date(false);
+ 
+     Ok((FileSystem::new(storage, opts)?, offset, sectors))
+@@ -365,7 +365,7 @@ fn read_into(spec: &str, dst: &mut [u8]) -> Result<usize, Error> {
+     let storage = nvme::NVMEStorage::new(1, offset)
+         .with_extent(sectors)
+         .map_err(|_| Error::BadArgs)?
+-        .with_read_budget(512 * 1024 * 1024 / 4096);
++        .with_read_budget(1024 * 1024 * 1024 / 4096);
+     let fs = FileSystem::new(storage, FsOptions::new().update_accessed_date(false))?;
+     let root = fs.root_dir();
+     let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+diff --git a/src/hv/windows/hv.c b/src/hv/windows/hv.c
+index 92e1028..8fde04f 100644
+--- a/src/hv/windows/hv.c
++++ b/src/hv/windows/hv.c
+@@ -340,10 +340,8 @@ void hv_safe_reset(const char *why)
+     if (hv_standalone_mu_active()) {
+         hv_fb_shadow_ctl(HV_FB_SHADOW_CTL_PAUSE);
+         fb_set_active(true);
+-        printf("\nHV: SAFE RESET on cpu%d: %s\n", smp_id(), why);
+-        printf("HV:   EL2  ELR=0x%lx ESR=0x%lx FAR=0x%lx\n",
+-               mrs(ELR_EL2), mrs(ESR_EL2), mrs(FAR_EL2));
+-        printf("HV:   EL12 ELR=0x%lx ESR=0x%lx FAR=0x%lx\n",
++        printf("HV: RESET cpu%d: %s | EL2=%lx/%lx/%lx | EL12=%lx/%lx/%lx\n",
++               smp_id(), why, mrs(ELR_EL2), mrs(ESR_EL2), mrs(FAR_EL2),
+                mrs(ELR_EL12), mrs(ESR_EL12), mrs(FAR_EL12));
+         if (cpu_features->apple_sysregs_unlocked) {
+             printf("HV:   L2C_ERR_STS=0x%lx ADR=0x%lx INF=0x%lx\n",
+@@ -1327,8 +1325,13 @@ int hv_init(void)
+     sysop("dsb ish");
+     sysop("isb");
+     if (!hv_windows_mtp_prepare()) {
+-        hv_windows_quarantine();
+-        return -1;
++        if (hv_standalone_mu_active()) {
++            printf("HV: standalone MTP handoff unavailable; continuing without built-in MTP\n");
++            hv_windows_flags &= ~HV_WINDOWS_MTP;
++        } else {
++            hv_windows_quarantine();
++            return -1;
++        }
+     }
+     hv_windows_ready = true;
+     return 0;
+@@ -1447,6 +1450,55 @@ static u64 standalone_uart_base;
+ static char standalone_uart_ring[STANDALONE_UART_RING];
+ static u32 standalone_uart_total;
+ 
++static bool handle_t6020_ans_unk_page(struct exc_info *ctx, u64 addr, u64 *val, bool write,
++                                      int width)
++{
++    UNUSED(ctx);
++    u64 off = addr - 0x34bce4000ULL;
++    /* T6020 omits legacy UNKNOWN_CTRL (+0x24008 from NVMe BAR 0x34bcc0000); reads fault. */
++    if (off == 0x008ULL) {
++        if (!write)
++            *val = 0;
++        return true;
++    }
++    if (!write) {
++        switch (width) {
++            case 0:
++                *val = read8(addr);
++                break;
++            case 1:
++                *val = read16(addr);
++                break;
++            case 2:
++                *val = read32(addr);
++                break;
++            case 3:
++                *val = read64(addr);
++                break;
++            default:
++                return false;
++        }
++        return true;
++    }
++    switch (width) {
++        case 0:
++            write8(addr, (u8)*val);
++            break;
++        case 1:
++            write16(addr, (u16)*val);
++            break;
++        case 2:
++            write32(addr, (u32)*val);
++            break;
++        case 3:
++            write64(addr, *val);
++            break;
++        default:
++            return false;
++    }
++    return true;
++}
++
+ static bool handle_standalone_uart(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width)
+ {
+     UNUSED(ctx);
+@@ -1504,7 +1556,7 @@ static void hv_standalone_prepare_board(void)
+ 
+     if (!caps->standalone_board_prep)
+         return;
+-    if (pmgr_adt_power_enable("/arm-io/spi3") < 0)
++    if (chip_id != T6020 && pmgr_adt_power_enable("/arm-io/spi3") < 0)
+         printf("HV: %s: /arm-io/spi3 not powered; no built-in keyboard or trackpad\n", caps->name);
+     if (tps6598x_foreach_hpm(hv_t8103_hpm_match, hv_t8103_hpm_wake_one, NULL) != HPM_FOREACH_MATCH)
+         printf("HV: %s: no USB-C port controller to wake\n", caps->name);
+@@ -1899,6 +1951,8 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
+     u64 flags = HV_WINDOWS_TSO;
+     if ((cur_boot_args.video.depth & 0xff) == 30 || chip_id == T8152)
+         flags |= HV_WINDOWS_FB_SHADOW;
++    if (chip_id == T6020)
++        flags |= HV_WINDOWS_MTP;
+     if (chip_id == T8152)
+         flags |= HV_WINDOWS_T8152_SOFT_GIC | HV_WINDOWS_CPUFREQ;
+     if (hv_windows_configure(flags) < 0) {
+@@ -2134,6 +2188,66 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
+         standalone_mu_active = false;
+         return -1;
+     }
++    if (chip_id == T6020) {
++        /* Map high-DRAM preboot carveouts [mem_top, dram_hi) minus MCC/TZ carveouts
++         * (mirrors proxyclient/aura/hv/__init__.py RAM-HIGH + unmap_carveouts()). */
++        u64 dram_hi = ram_base + mem_size_actual;
++        u64 hi_lo = ALIGN_UP(mem_top, SZ_16K);
++        if (ram_base && mem_size_actual && dram_hi > ram_base && dram_hi > hi_lo) {
++            u64 hi_end = ALIGN_DOWN(dram_hi, SZ_16K);
++            u64 cur = hi_lo;
++            u64 mapped_bytes = 0;
++            while (cur < hi_end) {
++                u64 next_cut = hi_end;
++                for (size_t i = 0; i < mcc_carveout_count; i++) {
++                    u64 cb = mcc_carveouts[i].base;
++                    u64 cs = mcc_carveouts[i].size;
++                    if (!cb || !cs || cb + cs < cb)
++                        continue;
++                    u64 u_lo = ALIGN_DOWN(cb, SZ_16K);
++                    u64 u_hi = ALIGN_UP(cb + cs, SZ_16K);
++                    if (u_hi <= cur || u_lo >= hi_end)
++                        continue;
++                    if (u_lo <= cur) {
++                        cur = (u_hi < hi_end) ? u_hi : hi_end;
++                        next_cut = cur;
++                        break;
++                    }
++                    if (u_lo < next_cut)
++                        next_cut = u_lo;
++                }
++                if (next_cut > cur) {
++                    if (hv_map_hw(cur, cur, next_cut - cur) < 0) {
++                        printf("HV: failed to map T6020 high DRAM [0x%lx, 0x%lx)\n", cur, next_cut);
++                        standalone_mu_active = false;
++                        return -1;
++                    }
++                    mapped_bytes += next_cut - cur;
++                    cur = next_cut;
++                }
++            }
++            printf("HV: T6020 high DRAM mapped 0x%lx bytes in [0x%lx, 0x%lx) (%zu TZ carveouts)\n",
++                   mapped_bytes, hi_lo, hi_end, mcc_carveout_count);
++        }
++        if (hv_windows_mtp_enabled() || hv_windows_mtp_carveout_reserved()) {
++            if (hv_map_hw(0x1800000ULL, 0x10020000000ULL, 0x100000ULL) < 0) {
++                printf("HV: failed to map T6020 MTP staging Stage-2 alias\n");
++                standalone_mu_active = false;
++                return -1;
++            }
++        }
++        /* J414s/J416s Stage-2 MMIO aliases (mirrors Glass/targets/j414s/target.json
++         * and Glass/auroradbg/src/auroradbg/usb_handoff.py). */
++        if (hv_map_hw(0x60000000ULL, 0xb02280000ULL, 0x10000ULL) < 0 ||
++            hv_map_hw(0x61000000ULL, 0xf02280000ULL, 0x10000ULL) < 0) {
++            printf("HV: failed to map T6020 xHCI Stage-2 aliases\n");
++            standalone_mu_active = false;
++            return -1;
++        }
++        /* Mask absent ANS2 UNKNOWN_CTRL (+0x24008) for unpatched AppleNvme.sys. */
++        hv_map_hook(0x34bce4000ULL, handle_t6020_ans_unk_page, SZ_16K);
++        printf("HV: T6020 xHCI/MTP aliases + ANS +0x24008 mask active\n");
++    }
+     if (j313_gpu_handoff) {
+         /* Map any validated iBoot GPU FW/UAT carveouts sitting outside [0x4000, phys_base)
+          * (specifically the four top-of-RAM UAT regions above mem_top) into Stage-2. */
+diff --git a/src/hv/windows/hv_exc.c b/src/hv/windows/hv_exc.c
+index 5171304..ffdb801 100644
+--- a/src/hv/windows/hv_exc.c
++++ b/src/hv/windows/hv_exc.c
+@@ -3808,10 +3808,12 @@ void hv_exc_serr(struct exc_info *ctx)
+         printf("HV: fatal: guest SError on cpu %d: host tick on cpu %d, boot CPU %d\n", smp_id(),
+                hv_tick_owner(), boot_cpu_idx);
+     }
+-    /* Standalone T8103 has no USB proxy host to answer hv_exc_proxy(). Acknowledge
++    /* Standalone mode has no USB proxy host to answer hv_exc_proxy(). Acknowledge
+      * transient non-recursive L2C access faults (e.g. unpowered MMIO probes during
+      * Mu/Windows bringup) and reboot cleanly if an SError storm persists. */
+-    if (hv_standalone_mu_active() && chip_id == T8103 && cpu_features->apple_sysregs_unlocked) {
++    if (hv_standalone_mu_active() &&
++        (chip_id == T8103 || chip_id == T6020 || chip_id == T6021 || chip_id == T6022) &&
++        cpu_features->apple_sysregs_unlocked) {
+         static u32 standalone_serr_count;
+         u64 sts = mrs(SYS_IMP_APL_L2C_ERR_STS);
+         u64 adr = mrs(SYS_IMP_APL_L2C_ERR_ADR);
+@@ -3822,20 +3824,16 @@ void hv_exc_serr(struct exc_info *ctx)
+         if ((sts & L2C_ERR_STS_ACCESS_FAULT) && !(sts & L2C_ERR_STS_RECURSIVE_FAULT) &&
+             standalone_serr_count < 16) {
+             standalone_serr_count++;
+-            printf("HV: standalone T8103 cleared transient SError #%u on cpu%d (ELR=0x%lx STS=0x%lx ADR=0x%lx INF=0x%lx)\n",
+-                   standalone_serr_count, smp_id(), ctx->elr, sts, adr, inf);
++            printf("HV: standalone cleared transient SError #%u on cpu%d (ELR=0x%lx ESR=0x%lx STS=0x%lx ADR=0x%lx INF=0x%lx)\n",
++                   standalone_serr_count, smp_id(), ctx->elr, ctx->esr, sts, adr, inf);
+             hv_exc_exit(ctx);
+             hv_wdt_breadcrumb('e');
+             return;
+         }
+         hv_fb_shadow_ctl(HV_FB_SHADOW_CTL_PAUSE);
+         fb_set_active(true);
+-        printf("\nHV: FATAL standalone T8103 SError #%u on cpu%d\n",
+-               standalone_serr_count, smp_id());
+-        printf("HV:   ELR=0x%lx ESR=0x%lx FAR=0x%lx SPSR=0x%lx\n",
+-               ctx->elr, ctx->esr, ctx->far, ctx->spsr);
+-        printf("HV:   L2C_ERR_STS=0x%lx ADR=0x%lx INF=0x%lx\n",
+-               sts, adr, inf);
++        printf("HV: FATAL SERR #%u cpu%d ELR=0x%lx ESR=0x%lx FAR=0x%lx STS=0x%lx ADR=0x%lx INF=0x%lx\n",
++               standalone_serr_count, smp_id(), ctx->elr, ctx->esr, ctx->far, sts, adr, inf);
+         iodev_console_flush();
+         hv_safe_reset("unrecoverable standalone guest SError");
+     }
+diff --git a/src/hv/windows/hv_logstrip.c b/src/hv/windows/hv_logstrip.c
+index 8178a43..c1909b3 100644
+--- a/src/hv/windows/hv_logstrip.c
++++ b/src/hv/windows/hv_logstrip.c
+@@ -35,6 +35,9 @@ struct ls_ring {
+ 
+ static struct ls_ring ls_guest = {.lines = HV_LOGSTRIP_GUEST_LINES};
+ static struct ls_ring ls_host = {.lines = HV_LOGSTRIP_HOST_LINES};
++static char ls_mtp[2][HV_LOGSTRIP_COLS + 1];
++static u32 ls_mtp_head;
++static u32 ls_mtp_count;
+ static u64 ls_uart_base;
+ static u64 ls_guest_bytes;
+ static u64 ls_start_counter;
+@@ -48,6 +51,12 @@ static void ls_commit(struct ls_ring *r)
+     if (!r->cur_len)
+         return;
+     r->cur[r->cur_len] = 0;
++    if (r == &ls_host && r->cur_len >= 12 && !memcmp(r->cur, "mtp-handoff:", 12)) {
++        memcpy(ls_mtp[ls_mtp_head], r->cur, r->cur_len + 1);
++        ls_mtp_head = (ls_mtp_head + 1) % 2;
++        if (ls_mtp_count < 2)
++            ls_mtp_count++;
++    }
+     memcpy(r->line[r->head], r->cur, r->cur_len + 1);
+     r->head = (r->head + 1) % r->lines;
+     if (r->count < r->lines)
+@@ -208,6 +217,18 @@ u32 hv_logstrip_snapshot(char rows[][HV_LOGSTRIP_COLS + 1], u32 max_rows)
+              "AURA HV LOG  t+%lus (hidden after %us)  guest uart %lu bytes", ls_seconds(),
+              HV_LOGSTRIP_SECONDS, ls_guest_bytes);
+     n = ls_copy_ring(&ls_host, rows, n, max_rows, 'H');
++    u32 first_mtp = (ls_mtp_head + 2 - ls_mtp_count) % 2;
++    for (u32 i = 0; i < ls_mtp_count && n < max_rows; i++) {
++        const char *s = ls_mtp[(first_mtp + i) % 2];
++        rows[n][0] = 'M';
++        rows[n][1] = ' ';
++        size_t len = strlen(s);
++        if (len > HV_LOGSTRIP_COLS - 2)
++            len = HV_LOGSTRIP_COLS - 2;
++        memcpy(&rows[n][2], s, len);
++        rows[n][2 + len] = 0;
++        n++;
++    }
+     n = ls_copy_ring(&ls_guest, rows, n, max_rows, 'G');
+     spin_unlock(&ls_lock);
+     return n;
+diff --git a/src/hv/windows/hv_platform.c b/src/hv/windows/hv_platform.c
+index d213515..d32277c 100644
+--- a/src/hv/windows/hv_platform.c
++++ b/src/hv/windows/hv_platform.c
+@@ -401,9 +401,11 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
+         .board_id = 0,
+         .name = "T6020",
+         .lower_tick_when_fb_paused = true,
++        .supports_mtp_handoff = true,
+         .supports_deep_wfi_cap = true,
+         .supports_standby_wake = true,
+         .release_non_proxy_usb = true,
++        .standalone_board_prep = true,
+         .restore_hpm_irqs = true,
+         .map_el2_adt_alias = true,
+         .preferred_tick_cpu = -1,
+diff --git a/src/hv/windows/hv_vgic.c b/src/hv/windows/hv_vgic.c
+index 3f50ed1..62796eb 100644
+--- a/src/hv/windows/hv_vgic.c
++++ b/src/hv/windows/hv_vgic.c
+@@ -2412,7 +2412,10 @@ void hv_vgicv3_init(void)
+             dist_base = DIST_BASE_42_BIT;
+             redist_base = REDIST_BASE_42_BIT;
+             its_base = ITS_BASE_42_BIT;
+-            num_cpus = (u16)smp_cpu_count();
++            num_cpus = hv_vgic_live_cpu_count();
++            if (num_cpus != (u16)smp_cpu_count())
++                printf("HV vGIC: sizing carrier to %u live CPUs (ADT reports %d)\n", num_cpus,
++                       smp_cpu_count());
+             break;
+         case T8142:
+             /* Match the T8142 Mu platform PCDs used by the M5 firmware. */
+@@ -2493,7 +2496,10 @@ void hv_vgicv3_init(void)
+             dist_base = DIST_BASE_42_BIT;
+             redist_base = REDIST_BASE_42_BIT;
+             its_base = ITS_BASE_42_BIT;
+-            num_cpus = (u16)smp_cpu_count();
++            num_cpus = hv_vgic_live_cpu_count();
++            if (num_cpus != (u16)smp_cpu_count())
++                printf("HV vGIC: sizing carrier to %u live CPUs (ADT reports %d)\n", num_cpus,
++                       smp_cpu_count());
+             break;
+         case T6030:
+         case T6031:
+diff --git a/src/hv/windows/mtp_handoff.c b/src/hv/windows/mtp_handoff.c
+index 0815d1a..defcae9 100644
+--- a/src/hv/windows/mtp_handoff.c
++++ b/src/hv/windows/mtp_handoff.c
+@@ -191,6 +191,26 @@ static const struct mtp_board_profile mtp_boards[] = {
+         .mtp_base = 0x37a400000ULL,
+         .mtp_size = 0x6c000,
+     },
++    {
++        .name = "J414s",
++        .model = "Mac14,9",
++        .model_len = sizeof("Mac14,9"),
++        .chip_id = T6020,
++        .board_id = 0x04,
++        .dart_sid = 1,
++        .stage_pa = 0x10020000000ULL,
++        .sram_base = 0x2a9c00000ULL,
++        .sram_size = 0x100000ULL,
++        .dock_irq = 0x2a9b14000ULL,
++        .dock_cfg = 0x2a9b30000ULL,
++        .dock_data = 0x2a9b34000ULL,
++        .dart_base = 0x2a9808000ULL,
++        .dart_size = 0x4000,
++        .dapf_base = 0x2a980c000ULL,
++        .dapf_size = 0x4000,
++        .mtp_base = 0x2a9400000ULL,
++        .mtp_size = 0x6c000,
++    },
+     {
+         .name = "J613",
+         .model = "Mac15,12",
+@@ -220,6 +240,9 @@ static struct {
+     iova_domain_t *iovad;
+     rtkit_dev_t *rtkit;
+     u64 dart_base;
++    u64 carveout_base;
++    u64 carveout_size;
++    bool carveout_reserved;
+     bool attempted, owned, ready, failed, stopped;
+     u32 busy;
+     u64 next_poll;
+@@ -265,17 +288,26 @@ static bool memory_valid(const struct mtp_board_profile *b)
+ {
+     u64 stage_pa = b->stage_pa;
+     u64 end = stage_pa + MTP_RESERVE_SIZE;
++    bool reserved_ok = mtp.carveout_reserved && mtp.carveout_base == stage_pa &&
++                       mtp.carveout_size == MTP_RESERVE_SIZE;
+     if (cur_boot_args.mem_size < MTP_RESERVE_SIZE ||
+         cur_boot_args.phys_base > UINT64_MAX - cur_boot_args.mem_size ||
+         stage_pa < cur_boot_args.phys_base ||
+         end > cur_boot_args.phys_base + cur_boot_args.mem_size ||
+-        heapblock_high_water() > stage_pa)
++        (!reserved_ok && heapblock_high_water() > stage_pa)) {
++        printf("mtp-handoff: mem check fail stage=%#lx hw=%#lx phys=%#lx sz=%#lx res=%d\n",
++               (unsigned long)stage_pa, (unsigned long)heapblock_high_water(),
++               (unsigned long)cur_boot_args.phys_base, (unsigned long)cur_boot_args.mem_size,
++               reserved_ok);
+         return false;
++    }
+     u64 adt_pa =
+         (uintptr_t)cur_boot_args.devtree - cur_boot_args.virt_base + cur_boot_args.phys_base;
+     if (adt_pa > UINT64_MAX - cur_boot_args.devtree_size ||
+-        overlaps(stage_pa, MTP_RESERVE_SIZE, adt_pa, cur_boot_args.devtree_size))
++        overlaps(stage_pa, MTP_RESERVE_SIZE, adt_pa, cur_boot_args.devtree_size)) {
++        printf("mtp-handoff: mem check fail: overlaps ADT\n");
+         return false;
++    }
+     int mm = adt_path_offset(adt, "/chosen/memory-map");
+     if (mm < 0)
+         return false;
+@@ -290,9 +322,46 @@ static bool memory_valid(const struct mtp_board_profile *b)
+             return false;
+         memcpy(range, p, sizeof(range));
+         if (range[0] > UINT64_MAX - range[1] ||
+-            overlaps(stage_pa, MTP_RESERVE_SIZE, range[0], range[1]))
++            overlaps(stage_pa, MTP_RESERVE_SIZE, range[0], range[1])) {
++            printf("mtp-handoff: mem check fail: overlaps %s\n", names[i]);
+             return false;
++        }
++    }
++    return true;
++}
++
++bool hv_windows_mtp_carveout_reserved(void)
++{
++    return mtp.carveout_reserved;
++}
++
++bool hv_windows_mtp_reserve_carveout(void)
++{
++    if (mtp.carveout_reserved)
++        return true;
++    u32 length = 0;
++    const char *model = adt_getprop(adt, 0, "model", &length);
++    const struct mtp_board_profile *b = select_board(model, length);
++    if (!b) {
++        printf("mtp-handoff: reserve skipped (no profile chip=%#x board=%#x)\n", chip_id,
++               board_id);
++        return false;
+     }
++    if (!memory_valid(b))
++        return false;
++    uintptr_t prev_hw = heapblock_high_water();
++    u64 reserve_end = b->stage_pa + MTP_RESERVE_SIZE;
++    if (prev_hw < reserve_end && !heapblock_raise_base(reserve_end)) {
++        printf("mtp-handoff: reserve failed to raise heap %#lx -> %#lx\n",
++               (unsigned long)prev_hw, (unsigned long)reserve_end);
++        return false;
++    }
++    mtp.carveout_base = b->stage_pa;
++    mtp.carveout_size = MTP_RESERVE_SIZE;
++    mtp.carveout_reserved = true;
++    printf("mtp-handoff: reserved %#lx/+%#lx (prev hw=%#lx, new hw=%#lx)\n",
++           (unsigned long)b->stage_pa, (unsigned long)MTP_RESERVE_SIZE, (unsigned long)prev_hw,
++           (unsigned long)heapblock_high_water());
+     return true;
+ }
+ 
+@@ -310,12 +379,16 @@ static bool resources_valid(void)
+         transport < 0 || !prop32(chosen, "chip-id", &value) || value != b->chip_id ||
+         !prop32(chosen, "board-id", &value) || value != b->board_id ||
+         !adt_is_compatible(adt, dart, "dart,t8110") ||
+-        !adt_is_compatible(adt, node, "iop,ascwrap-v6") ||
++        (!adt_is_compatible(adt, node, "iop,ascwrap-v6") &&
++         !(b->chip_id == T6020 && adt_is_compatible(adt, node, "iop,ascwrap-v4"))) ||
+         !adt_is_compatible(adt, mapper, "iommu-mapper") || !prop32(mapper, "reg", &value) ||
+         value != b->dart_sid || !prop32(mapper, "AAPL,phandle", &phandle) ||
+         !prop32(node, "iommu-parent", &value) || value != phandle ||
+-        !prop32(transport, "iommu-parent", &value) || value != phandle)
++        !prop32(transport, "iommu-parent", &value) || value != phandle) {
++        printf("mtp-handoff: phase1 ADT/profile mismatch chip=%#x board=%#x b=%s\n", chip_id,
++               board_id, b ? b->name : "none");
+         return false;
++    }
+     u64 base, size;
+     if (!reg(DOCK_PATH, 1, &base, &size) || base != b->dock_irq || size < 0x1000 ||
+         !reg(DOCK_PATH, 2, &base, &size) || base != b->dock_cfg || size < 0x1000 ||
+@@ -356,8 +429,13 @@ static bool resources_valid(void)
+              * backed by iBoot-owned DRAM. It is not part of the SRAM window. */
+             if (physical < cur_boot_args.phys_base ||
+                 physical + bytes > cur_boot_args.top_of_kernel_data ||
+-                overlaps(b->stage_pa, MTP_RESERVE_SIZE, physical, bytes))
++                overlaps(b->stage_pa, MTP_RESERVE_SIZE, physical, bytes)) {
++                printf("mtp-handoff: phase1 seg[%u] %#lx/+%#x outside [%#lx, %#lx)\n",
++                       offset / 32, (unsigned long)physical, bytes,
++                       (unsigned long)cur_boot_args.phys_base,
++                       (unsigned long)cur_boot_args.top_of_kernel_data);
+                 return false;
++            }
+         }
+         last_iova = iova + bytes;
+     }
+@@ -453,13 +531,17 @@ bool hv_windows_mtp_prepare(void)
+         goto fail;
+     printf("mtp-handoff: phase3 inherited ASC/DART state\n");
+     mtp.asc = asc_init(MTP_PATH);
+-    if (!mtp.asc || asc_cpu_running(mtp.asc) || exc_count != before ||
+-        read32(mtp.dart_base + DART_PROTECT) & 1 ||
+-        read32(mtp.dart_base + DART_TTBR + 4 * sid) & 1 ||
+-        read32(mtp.dart_base + DART_ENABLE) & (u32)BIT(sid) ||
+-        (read32(mtp.dart_base + DART_TCR + 4 * sid) & ~1U) ||
+-        (read32(mtp.dart_base + DART_TLBI) & BIT(31)) || exc_count != before) {
+-        printf("mtp-handoff: inherited ASC/DART is active, locked or unreadable\n");
++    bool asc_run = mtp.asc ? asc_cpu_running(mtp.asc) : false;
++    u32 d_prot = read32(mtp.dart_base + DART_PROTECT);
++    u32 d_ttbr = read32(mtp.dart_base + DART_TTBR + 4 * sid);
++    u32 d_en = read32(mtp.dart_base + DART_ENABLE);
++    u32 d_tcr = read32(mtp.dart_base + DART_TCR + 4 * sid);
++    u32 d_tlbi = read32(mtp.dart_base + DART_TLBI);
++    if (!mtp.asc || asc_run || exc_count != before || (d_prot & 1) || (d_ttbr & 1) ||
++        (d_en & (u32)BIT(sid)) || (d_tcr & ~1U) || (d_tlbi & BIT(31))) {
++        printf("mtp-handoff: phase3 bad state run=%d prot=%#x ttbr=%#x en=%#x tcr=%#x tlbi=%#x "
++               "exc=%d\n",
++               asc_run, d_prot, d_ttbr, d_en, d_tcr, d_tlbi, exc_count - before);
+         goto fail;
+     }
+     mtp.owned = true;
+diff --git a/src/hv/windows/mtp_handoff.h b/src/hv/windows/mtp_handoff.h
+index cb53cfb..df40947 100644
+--- a/src/hv/windows/mtp_handoff.h
++++ b/src/hv/windows/mtp_handoff.h
+@@ -4,6 +4,8 @@
+ 
+ #include "types.h"
+ 
++bool hv_windows_mtp_reserve_carveout(void);
++bool hv_windows_mtp_carveout_reserved(void);
+ bool hv_windows_mtp_prepare(void);
+ bool hv_windows_mtp_map_guest(void);
+ bool hv_windows_mtp_stop(void);
+diff --git a/src/payload.c b/src/payload.c
+index 68e16b1..d9c9d1b 100644
+--- a/src/payload.c
++++ b/src/payload.c
+@@ -14,6 +14,7 @@
+ #if defined(AURA_WINDOWS) && defined(ESP_STAGE2)
+ #include "hv/windows/hv.h"
+ #include "hv/windows/hv_secboot.h"
++#include "hv/windows/mtp_handoff.h"
+ #endif
+ #include "nvme.h"
+ #include "secboot.h"
+@@ -812,6 +813,9 @@ int payload_run(void)
+             printf("Payload: winmu NVMe init failed\n");
+             return -1;
+         }
++        /* Reserve the MTP staging/RTKit carveout below any large winmu (e.g. WinPE) load. */
++        if (chip_id == T6020)
++            hv_windows_mtp_reserve_carveout();
+         if (rust_load_image(winmu_spec, &mu_img, &mu_size, NULL, NULL, 0) || !mu_img || !mu_size) {
+             printf("Payload: winmu could not read %s\n", winmu_spec);
+             nvme_shutdown();
